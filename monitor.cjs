@@ -18,7 +18,7 @@ globalThis.browser = { storage: { local: {
   set: async (o) => { for (const [k, v] of Object.entries(o)) if (k !== 'radarPetAff') db[k] = v; },
   remove: async (k) => { delete db[k]; }
 } } };
-require('./lib/lib.js'); require('./lib/store.js'); require('./lib/api.js');
+require('./lib.js'); require('./store.js'); require('./api.js');
 
 const brl = (n) => 'R$ ' + Number(n).toFixed(2).replace('.', ',');
 const yymmdd = () => { const d = new Date(); return String(d.getUTCFullYear()).slice(2) + String(d.getUTCMonth() + 1).padStart(2, '0') + String(d.getUTCDate()).padStart(2, '0'); };
