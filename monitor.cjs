@@ -117,8 +117,15 @@ async function runKeyword(w) {
     } catch (e) {
       failed++;
       console.error(`[${w.keyword}] ERRO: ${e.message}`);
-      await telegram(`⚠️ Radar Shopee (nuvem) — falha em "${w.keyword}":\n${String(e.message).slice(0, 300)}`);
+      // Erro que não é de credencial/limite: roda o diagnóstico para descobrir o que a API não aceita.
+      let diag = '';
+      if (!['NO_CREDS', 'NETWORK', 10020, 10030, 10031, 10032, 10033, 10034, 10035].includes(e.code)) {
+        try { diag = await RadarAPI.diagnose(w.keyword); } catch (x) { diag = '(diagnóstico falhou: ' + x.message + ')'; }
+        console.error('--- DIAGNÓSTICO (envie estas linhas para quem está ajudando) ---\n' + diag);
+      }
+      await telegram(`⚠️ Radar Shopee (nuvem) — falha em "${w.keyword}":\n${String(e.message).slice(0, 300)}${diag ? '\n\nDiagnóstico:\n' + diag : ''}`);
     }
+    if (RadarAPI.notes.length) { console.log('[aviso] a API precisou de contorno: ' + RadarAPI.notes.splice(0).join(' | ')); }
     saveDb();   // salva a cada keyword: nada se perde se uma falhar
   }
   saveDb();
