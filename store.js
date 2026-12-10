@@ -175,9 +175,12 @@
         hist[key] = merged.slice(-KEEP_POINTS);
         const rc = rcat[rk], lc = cat[key];
         if (rc) {
-          const newer = !lc || Date.parse(rc.lastSeen || 0) > Date.parse(lc.lastSeen || 0);
+          // O registro mais recente vence campo a campo, mas campos vazios são completados pelo outro lado
+          // (ex.: a comissão que só a nuvem conhece não se perde porque o registro local é mais novo).
+          const remoteNewer = !lc || Date.parse(rc.lastSeen || 0) > Date.parse(lc.lastSeen || 0);
+          const filled = (x) => Object.fromEntries(Object.entries(x || {}).filter(([, v]) => v !== null && v !== undefined && v !== ''));
           const kws = [...new Set([...((lc && lc.keywords) || []), ...(rc.keywords || [])])].slice(-12);
-          cat[key] = Object.assign({}, newer ? Object.assign({}, lc || {}, rc) : lc, { keywords: kws });
+          cat[key] = Object.assign({}, remoteNewer ? filled(lc) : filled(rc), remoteNewer ? filled(rc) : filled(lc), { keywords: kws });
         }
       }
       await set({ radarPetPriceHistory: hist, radarPetCatalog: cat });
