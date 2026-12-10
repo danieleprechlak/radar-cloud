@@ -18,7 +18,7 @@ globalThis.browser = { storage: { local: {
   set: async (o) => { for (const [k, v] of Object.entries(o)) if (k !== 'radarPetAff') db[k] = v; },
   remove: async (k) => { delete db[k]; }
 } } };
-require('./lib.js'); require('./store.js'); require('./api.js');
+require('./lib/lib.js'); require('./lib/store.js'); require('./lib/api.js');
 
 const brl = (n) => 'R$ ' + Number(n).toFixed(2).replace('.', ',');
 const yymmdd = () => { const d = new Date(); return String(d.getUTCFullYear()).slice(2) + String(d.getUTCMonth() + 1).padStart(2, '0') + String(d.getUTCDate()).padStart(2, '0'); };
@@ -62,14 +62,16 @@ async function runKeyword(w) {
   const events = [];
   const pages = Math.max(1, Math.min(5, Number(w.pages) || 1));
   let count = 0;
-  for (let page = 1; page <= pages; page++) {
-    const r = await RadarAPI.productOffers({ keyword: w.keyword, page, limit: 60, sortType: 1 });
-    if (!r.items.length) { if (page === 1) throw new Error('A API não retornou produtos para esta keyword.'); break; }
-    const rec = await RadarStore.record(r.items, w.keyword);
-    for (const k of Object.keys(total)) total[k] += rec.changes[k] || 0;
-    events.push(...rec.events); count += r.items.length;
-    if (!r.hasNextPage) break;
-  }
+  const got = await RadarAPI.searchPages({
+    keyword: w.keyword, want: pages * 60, sortType: 1,
+    onPage: async (items) => {
+      const rec = await RadarStore.record(items, w.keyword);
+      for (const k of Object.keys(total)) total[k] += rec.changes[k] || 0;
+      events.push(...rec.events);
+    }
+  });
+  count = got.length;
+  if (!count) throw new Error('A API não retornou produtos para esta keyword.');
   const part = [];
   if (total.priceDown) part.push(`${total.priceDown} caíram de preço`);
   if (total.priceUp) part.push(`${total.priceUp} subiram`);
