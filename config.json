@@ -1,0 +1,15 @@
+{
+  "minDropPct": 10,
+  "minDiscountIncreasePP": 10,
+  "alertOnDiscountIncrease": true,
+  "maxAlertsPerRun": 15,
+  "cooldownHours": 48,
+  "minRating": 4.0,
+  "minSales": 10,
+  "alertDelayMs": 3200,
+  "keywordDelayMs": 600,
+  "sendSummary": false,
+  "keepDays": 21,
+  "keepPoints": 30,
+  "heartbeatHours": 48
+}

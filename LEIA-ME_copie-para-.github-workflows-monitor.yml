@@ -2,8 +2,8 @@ name: Radar Shopee - monitor
 
 on:
   schedule:
-    # 11:00 e 23:00 UTC = 08:00 e 20:00 no horario de Brasilia (o GitHub pode atrasar alguns minutos)
-    - cron: '0 11,23 * * *'
+    # 4x por dia: 00:00, 06:00, 12:00 e 18:00 no horario de Brasilia (03, 09, 15 e 21 UTC). O GitHub pode atrasar alguns minutos.
+    - cron: '0 3,9,15,21 * * *'
   workflow_dispatch:   # permite rodar manualmente (aba Actions > Run workflow)
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -34,8 +34,4 @@ jobs:
 
       - name: Salvar historico no repositorio
         if: always()
-        run: |
-          git config user.name "radar-bot"
-          git config user.email "radar-bot@users.noreply.github.com"
-          git add data/db.json
-          git diff --cached --quiet || (git commit -m "dados: $(date -u +%Y-%m-%dT%H:%MZ)" && git push)
+        run: bash save-data.sh
