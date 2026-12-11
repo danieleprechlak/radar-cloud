@@ -102,8 +102,8 @@ async function runKeyword(w) {
     keyword: w.keyword, want: w.pages * 60, sortType: 1,
     onPage: async (batch) => { const rec = await RadarStore.record(batch, w.keyword); events.push(...rec.events); total.total += rec.changes.total; total.newItems += rec.changes.newItems; }
   });
-  if (!items.length) throw new Error('A API não retornou produtos para esta keyword.');
-  return { count: items.length, events, newItems: total.newItems };
+  // Keyword sem resultado na Shopee NÃO é erro (é comum em buscas muito específicas): apenas fica registrada como "sem resultados".
+  return { count: items.length, events, newItems: total.newItems, empty: items.length === 0 };
 }
 
 // ---------- escolha dos alertas ----------
@@ -182,7 +182,7 @@ async function sendAlerts(alerts) {
   }
   const watch = loadWatch();
   console.log(`Radar: ${watch.length} keywords | alerta: queda ≥ ${CFG.minDropPct}%${CFG.alertOnDiscountIncrease ? ` ou desconto +${CFG.minDiscountIncreasePP} p.p.` : ''} | máx. ${CFG.maxAlertsPerRun}/execução`);
-  const events = new Map(), failures = [];
+  const events = new Map(), failures = [], empties = [];
   let analyzed = 0, newItems = 0, aborted = false;
 
   for (let i = 0; i < watch.length; i++) {
@@ -194,6 +194,7 @@ async function sendAlerts(alerts) {
         catch (e) { if (e.code === 10030 && !waited) { waited = true; console.log(`[limite da API] aguardando ${CFG.rateLimitWaitMs / 1000}s…`); await sleep(CFG.rateLimitWaitMs); continue; } throw e; }
       }
       analyzed += r.count; newItems += r.newItems;
+      if (r.empty) { empties.push(w.keyword); console.log(`[${w.keyword}] sem resultados na Shopee`); }
       for (const e of r.events) { const p = events.get(e.url); if (!p || gain(e) > gain(p)) events.set(e.url, Object.assign({ keyword: w.keyword }, e)); }
     } catch (e) {
       failures.push({ keyword: w.keyword, code: e.code, message: String(e.message) });
@@ -206,10 +207,14 @@ async function sendAlerts(alerts) {
   saveDb(false);
   if (RadarAPI.notes.length) console.log('[aviso] a API precisou de contorno: ' + RadarAPI.notes.splice(0).join(' | '));
 
+  // Se a maioria das keywords volta vazia, algo está errado (ex.: API devolvendo vazio): isso SIM é falha.
+  const massEmpty = empties.length > watch.length * 0.5;
+  if (massEmpty) failures.push({ keyword: empties[0], code: 'EMPTY', message: `A API devolveu zero produtos para ${empties.length} de ${watch.length} keywords.` });
+
   // Alertas: produto por produto.
   let sent = 0;
   const alerts = aborted ? [] : selectAlerts([...events.values()]);
-  console.log(`Analisados ${analyzed} produtos em ${watch.length - failures.length} keywords; ${events.size} mudaram; ${alerts.length} viram alerta.`);
+  console.log(`Analisados ${analyzed} produtos em ${watch.length - failures.length - empties.length} keywords${empties.length ? ` (${empties.length} sem resultados)` : ''}; ${events.size} mudaram; ${alerts.length} viram alerta.`);
   if (alerts.length) sent = await sendAlerts(alerts);
 
   // Falhas: UMA mensagem só (não uma por keyword).
@@ -223,9 +228,9 @@ async function sendAlerts(alerts) {
   if (CFG.sendSummary && !failures.length) await sendText(`✅ Radar Shopee: ${analyzed} produtos em ${watch.length} keywords · ${sent} alerta(s) enviado(s).`);
 
   const log = db.radarPetRunLog || [];
-  log.unshift({ t: Date.now(), keyword: '(todas)', ok: !aborted && failures.length < Math.max(1, watch.length * 0.2), source: 'nuvem', message: `${watch.length} keywords · ${analyzed} produtos · ${sent} alerta(s) · ${failures.length} falha(s)` });
+  log.unshift({ t: Date.now(), keyword: '(todas)', ok: !aborted && !massEmpty && failures.length < Math.max(1, watch.length * 0.2), source: 'nuvem', message: `${watch.length} keywords · ${analyzed} produtos · ${sent} alerta(s) · ${empties.length} sem resultados · ${failures.length} falha(s)` });
   db.radarPetRunLog = log.slice(0, 30);
   saveDb(true);
-  console.log(`Concluído: ${sent} alerta(s) enviado(s), ${failures.length} falha(s).`);
-  if (aborted || failures.length > watch.length * 0.2) process.exitCode = 1;   // poucas falhas isoladas não derrubam a execução
+  console.log(`Concluído: ${sent} alerta(s) enviado(s), ${empties.length} keyword(s) sem resultados, ${failures.length} falha(s).`);
+  if (aborted || massEmpty || failures.length > watch.length * 0.2) process.exitCode = 1;   // poucas falhas isoladas não derrubam a execução
 })();
