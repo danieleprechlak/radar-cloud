@@ -1,9 +1,10 @@
 {
-  "minDropPct": 10,
+  "minDropPct": 1,
   "minDiscountIncreasePP": 10,
   "alertOnDiscountIncrease": true,
-  "maxAlertsPerRun": 15,
-  "cooldownHours": 48,
+  "maxAlertsPerRun": 40,
+  "queueMaxAgeHours": 6,
+  "cooldownHours": 6,
   "minRating": 4.0,
   "minSales": 10,
   "alertDelayMs": 3200,
@@ -11,5 +12,9 @@
   "sendSummary": false,
   "keepDays": 21,
   "keepPoints": 30,
-  "heartbeatHours": 48
+  "heartbeatHours": 48,
+  "maxRunMinutes": 35,
+  "maxApiPagesPerKeyword": 3,
+  "maxConsecutiveFailures": 8,
+  "maxRateLimitWaits": 3
 }
