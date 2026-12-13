@@ -8,7 +8,7 @@
   "minRating": 4.0,
   "minSales": 10,
   "alertDelayMs": 3200,
-  "keywordDelayMs": 600,
+  "keywordDelayMs": 300,
   "sendSummary": false,
   "keepDays": 21,
   "keepPoints": 30,
@@ -16,5 +16,6 @@
   "maxRunMinutes": 35,
   "maxApiPagesPerKeyword": 3,
   "maxConsecutiveFailures": 8,
-  "maxRateLimitWaits": 3
+  "maxRateLimitWaits": 3,
+  "retryPauseMs": 20000
 }

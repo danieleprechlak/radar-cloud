@@ -19,8 +19,9 @@ const DEFAULTS = {
   minRating: 4.0,                 // ignora produtos com nota menor (se a nota for conhecida)
   minSales: 10,                   // ignora produtos com menos vendas (se as vendas forem conhecidas)
   alertDelayMs: 3200,             // intervalo entre mensagens (o Telegram limita ~20/min em grupos)
-  keywordDelayMs: 600,            // intervalo entre keywords (respeita o limite da API)
+  keywordDelayMs: 300,            // intervalo entre keywords (respeita o limite da API)
   rateLimitWaitMs: 60000,
+  retryPauseMs: 20000,            // pausa antes da "segunda chance" das keywords que falharam
   maxRateLimitWaits: 3,           // se a API limitar a taxa mais que isto numa execução, para e continua na próxima
   maxRunMinutes: 35,              // orçamento de tempo: ao estourar, salva, envia alertas e retoma de onde parou na próxima execução
   maxApiPagesPerKeyword: 3,       // teto de chamadas por keyword (a API limita o tamanho da página)
@@ -117,7 +118,7 @@ async function notifyOnce(key, text, hours) {
 async function runKeyword(w) {
   const total = { total: 0, newItems: 0 }, events = [];
   const items = await RadarAPI.searchPages({
-    keyword: w.keyword, want: w.pages * 60, sortType: 1, maxPages: CFG.maxApiPagesPerKeyword,
+    keyword: w.keyword, want: w.pages * 50, sortType: 1, maxPages: CFG.maxApiPagesPerKeyword,
     onPage: async (batch) => { const rec = await RadarStore.record(batch, w.keyword); events.push(...rec.events); total.total += rec.changes.total; total.newItems += rec.changes.newItems; }
   });
   // Keyword sem resultado na Shopee NÃO é erro (é comum em buscas muito específicas): apenas fica registrada como "sem resultados".
@@ -252,6 +253,29 @@ async function sendAlerts(alerts) {
     if (done % 25 === 0) { log(`[progresso] ${done}/${watch.length} keywords · ${apiStats()}`); saveDb(false); }
     await sleep(delay);
   }
+  // Segunda chance: o erro "10000 System Error" é instabilidade da Shopee e costuma passar. Se ainda há tempo, repete UMA vez as que falharam.
+  if (failures.length && !aborted && !stopReason && Date.now() - T0 < (CFG.maxRunMinutes - 3) * 60e3) {
+    log(`[segunda chance] repetindo ${failures.length} keyword(s) que falharam, depois de ${CFG.retryPauseMs / 1000}s de pausa…`);
+    await sleep(CFG.retryPauseMs);
+    const again = failures.splice(0);
+    for (const f of again) {
+      const w = watch.find((x) => x.keyword === f.keyword);
+      if (!w || Date.now() - T0 > CFG.maxRunMinutes * 60e3) { failures.push(f); continue; }
+      try {
+        const r = await runKeyword(w);
+        analyzed += r.count; newItems += r.newItems;
+        if (r.empty) { empties.push(w.keyword); }
+        for (const e of r.events) { const p = events.get(e.url); if (!p || gain(e) > gain(p)) events.set(e.url, Object.assign({ keyword: w.keyword }, e)); }
+        log(`[${w.keyword}] recuperada na segunda chance`);
+      } catch (e) {
+        failures.push({ keyword: w.keyword, code: e.code, message: String(e.message) });
+        log(`[${w.keyword}] continua falhando: ${e.message}`);
+        if (FATAL.includes(e.code)) { aborted = true; break; }
+      }
+      await sleep(delay);
+    }
+  }
+
   // Se parou antes do fim, a próxima execução continua daqui; se terminou, volta ao início.
   db.radarPetCursor = (stopReason || aborted) ? (start + done) % all.length : 0;
   saveDb(false);
