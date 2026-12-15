@@ -15,7 +15,9 @@ const DEFAULTS = {
   alertOnDiscountIncrease: true,  // false = só alerta por queda de preço
   maxAlertsPerRun: 40,            // teto de mensagens por execução (os melhores primeiro); o excedente vai para a FILA
   queueMaxAgeHours: 6,            // alerta que ficou na fila por mais que isto é descartado (preço já pode ter mudado)
-  cooldownHours: 6,               // não repete o mesmo produto neste prazo, a menos que o preço caia de novo
+  cooldownHours: 168,             // não repete o mesmo produto por 7 dias...
+  repeatMinDropPct: 3,            // ...a menos que ele fique pelo menos 3% mais barato que no último aviso (novo preço mínimo)
+  concurrency: 3,                 // keywords consultadas ao mesmo tempo (a API demora ~segundos por chamada); cai para 1 se a Shopee limitar o ritmo
   minRating: 4.0,                 // ignora produtos com nota menor (se a nota for conhecida)
   minSales: 10,                   // ignora produtos com menos vendas (se as vendas forem conhecidas)
   alertDelayMs: 3200,             // intervalo entre mensagens (o Telegram limita ~20/min em grupos)
@@ -163,7 +165,9 @@ function selectAlerts(events) {
     if (Number.isFinite(c.rating) && c.rating < CFG.minRating) continue;
     if (Number.isFinite(c.sales) && c.sales < CFG.minSales) continue;
     const last = sent[a.url];
-    if (last && now - last.t < CFG.cooldownHours * 3600e3 && a.price >= last.price - 0.005) continue;   // já avisado a esse preço há pouco
+    // Já avisado há pouco? Só avisa de novo se agora estiver pelo menos repeatMinDropPct% MAIS BARATO que no último aviso
+    // (evita repetir produtos cujo preço fica oscilando: 100 → 70 → 100 → 70...).
+    if (last && now - last.t < CFG.cooldownHours * 3600e3 && a.price > last.price * (1 - CFG.repeatMinDropPct / 100)) continue;
     ok.push(a);
   }
   ok.sort((x, y) => gain(y) - gain(x));
@@ -201,7 +205,7 @@ async function sendAlerts(alerts) {
     let r = a.image ? await tg('sendPhoto', { photo: a.image, caption: text }) : { ok: false };
     if (!r.ok) r = await sendText(text);                          // sem foto (ou foto recusada): manda só o texto
     if (r.ok) {
-      sent++; db.radarPetAlerts[a.url] = { t: Date.now(), price: a.price, keyword: a.keyword };
+      sent++; db.radarPetAlerts[a.url] = { t: Date.now(), price: a.price, keyword: a.keyword }; saveDb(false);
       console.log(`[alerta] enviado (${a.kind}): ${a.title.slice(0, 50)} ${money(a.from)} → ${money(a.price)}`);
     } else console.error(`[alerta] Telegram recusou: ${r.description || '?'}`);
     await sleep(CFG.alertDelayMs);
@@ -224,35 +228,50 @@ async function sendAlerts(alerts) {
   const events = new Map(), failures = [], empties = [];
   let analyzed = 0, newItems = 0, aborted = false, done = 0, consecutive = 0, rateHits = 0, delay = CFG.keywordDelayMs, stopReason = '';
 
-  for (let i = 0; i < watch.length; i++) {
-    if (Date.now() - T0 > CFG.maxRunMinutes * 60e3) { stopReason = 'tempo'; break; }
-    const w = watch[i];
-    try {
-      let r;
-      for (;;) {
-        try { r = await runKeyword(w); break; }
-        catch (e) {
-          if (e.code !== 10030) throw e;
-          if (++rateHits > CFG.maxRateLimitWaits) { e.stopRun = true; throw e; }
-          log(`[limite da API] aguardando ${CFG.rateLimitWaitMs / 1000}s (${rateHits}/${CFG.maxRateLimitWaits}) e reduzindo o ritmo…`);
-          await sleep(CFG.rateLimitWaitMs); delay = Math.min(5000, Math.max(delay * 2, 1000));
+  // Vários trabalhadores consultam keywords ao mesmo tempo (o gargalo é a espera pela API, não o processamento).
+  let next = 0, completed = 0, concNow = Math.max(1, CFG.concurrency), pauseUntil = 0;
+  const pending = new Set();                                    // keywords despachadas e ainda NÃO concluídas (para retomar sem pular nenhuma)
+  const gate = async () => { while (Date.now() < pauseUntil) await sleep(Math.min(1000, pauseUntil - Date.now())); };
+  const halted = () => !!stopReason || aborted;
+
+  async function worker(id) {
+    for (;;) {
+      if (halted()) return;
+      if (Date.now() - T0 > CFG.maxRunMinutes * 60e3) { stopReason = stopReason || 'tempo'; return; }
+      if (id >= concNow) return;                                // a API limitou o ritmo: trabalhadores extras se aposentam
+      const i = next++; if (i >= watch.length) return;
+      const w = watch[i]; pending.add(i);
+      try {
+        let r;
+        for (;;) {
+          await gate();
+          try { r = await runKeyword(w); break; }
+          catch (e) {
+            if (e.code !== 10030) throw e;
+            if (++rateHits > CFG.maxRateLimitWaits) { e.stopRun = true; throw e; }
+            concNow = 1; delay = Math.min(5000, Math.max(delay * 2, 1000));
+            pauseUntil = Math.max(pauseUntil, Date.now() + CFG.rateLimitWaitMs);
+            log(`[limite da API] pausa de ${CFG.rateLimitWaitMs / 1000}s (${rateHits}/${CFG.maxRateLimitWaits}); passando a 1 keyword por vez e reduzindo o ritmo…`);
+          }
         }
+        consecutive = 0; analyzed += r.count; newItems += r.newItems;
+        if (r.empty) { empties.push(w.keyword); log(`[${w.keyword}] sem resultados na Shopee`); }
+        for (const e of r.events) { const p = events.get(e.url); if (!p || gain(e) > gain(p)) events.set(e.url, Object.assign({ keyword: w.keyword }, e)); }
+      } catch (e) {
+        if (e.stopRun) { stopReason = stopReason || 'limite'; return; }          // esta keyword continua "pendente": será refeita na próxima execução
+        consecutive++;
+        failures.push({ keyword: w.keyword, code: e.code, message: String(e.message) });
+        log(`[${w.keyword}] ERRO: ${e.message}`);
+        if (FATAL.includes(e.code)) { aborted = true; pending.delete(i); return; }   // credencial/conta: não adianta insistir nas outras
+        if (consecutive >= CFG.maxConsecutiveFailures) { stopReason = stopReason || 'instavel'; pending.delete(i); return; }   // API instável: para em vez de gastar o tempo todo
       }
-      consecutive = 0; analyzed += r.count; newItems += r.newItems;
-      if (r.empty) { empties.push(w.keyword); log(`[${w.keyword}] sem resultados na Shopee`); }
-      for (const e of r.events) { const p = events.get(e.url); if (!p || gain(e) > gain(p)) events.set(e.url, Object.assign({ keyword: w.keyword }, e)); }
-    } catch (e) {
-      if (e.stopRun) { stopReason = 'limite'; break; }
-      consecutive++;
-      failures.push({ keyword: w.keyword, code: e.code, message: String(e.message) });
-      log(`[${w.keyword}] ERRO: ${e.message}`);
-      if (FATAL.includes(e.code)) { aborted = true; break; }                 // credencial/conta: não adianta insistir nas outras
-      if (consecutive >= CFG.maxConsecutiveFailures) { stopReason = 'instavel'; break; }   // API instável: para em vez de gastar o tempo todo
+      pending.delete(i); completed++;
+      if (completed % 25 === 0) { log(`[progresso] ${completed}/${watch.length} keywords · ${apiStats()}`); saveDb(false); }
+      await sleep(delay);
     }
-    done++;
-    if (done % 25 === 0) { log(`[progresso] ${done}/${watch.length} keywords · ${apiStats()}`); saveDb(false); }
-    await sleep(delay);
   }
+  await Promise.all(Array.from({ length: Math.max(1, CFG.concurrency) }, (_, k) => worker(k)));
+  done = completed;
   // Segunda chance: o erro "10000 System Error" é instabilidade da Shopee e costuma passar. Se ainda há tempo, repete UMA vez as que falharam.
   if (failures.length && !aborted && !stopReason && Date.now() - T0 < (CFG.maxRunMinutes - 3) * 60e3) {
     log(`[segunda chance] repetindo ${failures.length} keyword(s) que falharam, depois de ${CFG.retryPauseMs / 1000}s de pausa…`);
@@ -277,13 +296,18 @@ async function sendAlerts(alerts) {
   }
 
   // Se parou antes do fim, a próxima execução continua daqui; se terminou, volta ao início.
-  db.radarPetCursor = (stopReason || aborted) ? (start + done) % all.length : 0;
+  const resumeAt = pending.size ? Math.min(...pending) : Math.min(next, watch.length);   // primeira keyword não concluída
+  db.radarPetCursor = (stopReason || aborted) ? (start + resumeAt) % all.length : 0;
   saveDb(false);
   log(`Coleta ${stopReason || aborted ? 'INTERROMPIDA (' + (aborted ? 'credencial' : stopReason) + ')' : 'concluída'}: ${done}/${watch.length} keywords · ${apiStats()}`);
   if (RadarAPI.notes.length) log('[aviso] a API precisou de contorno: ' + RadarAPI.notes.splice(0).join(' | '));
   if (stopReason === 'tempo' || stopReason === 'limite') {
     const why = stopReason === 'tempo' ? `a varredura passou de ${CFG.maxRunMinutes} min` : 'a API da Shopee limitou a taxa de chamadas';
-    await notifyOnce('partial', `⏱️ Radar Shopee (nuvem): ${why}. Foram ${done} de ${watch.length} keywords; a próxima execução continua de onde parou. Se isso se repetir, reduza as keywords em watch.json ou aumente o intervalo entre execuções.`, 12);
+    const cycles = Math.max(1, Math.ceil(watch.length / Math.max(1, done)));
+    const cobertura = done > 0
+      ? `Esta execução cobriu ${done} de ${watch.length} keywords; a próxima continua de onde parou. Cada keyword é revisada a cada ~${cycles} execuções. Para cobrir tudo em cada execução: reduza as keywords em watch.json ou aumente o intervalo.`
+      : `Nenhuma keyword pôde ser concluída nesta execução; a próxima tenta de novo do mesmo ponto. Se isso se repetir, reduza "concurrency" no config.json ou aumente o intervalo entre execuções.`;
+    await notifyOnce('partial', `⏱️ Radar Shopee (nuvem): ${why}. ${cobertura}`, 24);
   }
 
   // Se a maioria das keywords volta vazia, algo está errado (ex.: API devolvendo vazio): isso SIM é falha.
