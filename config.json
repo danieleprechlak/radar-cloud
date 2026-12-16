@@ -19,5 +19,6 @@
   "sendSummary": false,
   "keepDays": 21,
   "keepPoints": 30,
-  "heartbeatHours": 48
+  "heartbeatHours": 48,
+  "failAlertAfterRuns": 3
 }

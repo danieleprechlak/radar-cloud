@@ -23,6 +23,7 @@ const DEFAULTS = {
   alertDelayMs: 3200,             // intervalo entre mensagens (o Telegram limita ~20/min em grupos)
   keywordDelayMs: 300,            // intervalo entre keywords (respeita o limite da API)
   rateLimitWaitMs: 60000,
+  failAlertAfterRuns: 3,          // falha isolada é normal nesta API: só avisa se a MESMA keyword falhar em 3 execuções seguidas
   retryPauseMs: 20000,            // pausa antes da "segunda chance" das keywords que falharam
   maxRateLimitWaits: 3,           // se a API limitar a taxa mais que isto numa execução, para e continua na próxima
   maxRunMinutes: 35,              // orçamento de tempo: ao estourar, salva, envia alertas e retoma de onde parou na próxima execução
@@ -225,7 +226,7 @@ async function sendAlerts(alerts) {
   const start = all.length ? (Number(db.radarPetCursor) || 0) % all.length : 0;
   const watch = all.slice(start).concat(all.slice(0, start));
   log(`Radar: ${all.length} keywords${start ? ` (retomando da nº ${start + 1})` : ''} | alerta: queda ${CFG.minDropPct > 0 ? '≥ ' + CFG.minDropPct + '%' : 'de qualquer valor'}${CFG.alertOnDiscountIncrease ? ` ou desconto +${CFG.minDiscountIncreasePP} p.p.` : ''} | máx. ${CFG.maxAlertsPerRun}/execução | orçamento ${CFG.maxRunMinutes} min`);
-  const events = new Map(), failures = [], empties = [];
+  const events = new Map(), failures = [], empties = [], okKeywords = new Set();
   let analyzed = 0, newItems = 0, aborted = false, done = 0, consecutive = 0, rateHits = 0, delay = CFG.keywordDelayMs, stopReason = '';
 
   // Vários trabalhadores consultam keywords ao mesmo tempo (o gargalo é a espera pela API, não o processamento).
@@ -254,7 +255,7 @@ async function sendAlerts(alerts) {
             log(`[limite da API] pausa de ${CFG.rateLimitWaitMs / 1000}s (${rateHits}/${CFG.maxRateLimitWaits}); passando a 1 keyword por vez e reduzindo o ritmo…`);
           }
         }
-        consecutive = 0; analyzed += r.count; newItems += r.newItems;
+        consecutive = 0; analyzed += r.count; newItems += r.newItems; okKeywords.add(w.keyword);
         if (r.empty) { empties.push(w.keyword); log(`[${w.keyword}] sem resultados na Shopee`); }
         for (const e of r.events) { const p = events.get(e.url); if (!p || gain(e) > gain(p)) events.set(e.url, Object.assign({ keyword: w.keyword }, e)); }
       } catch (e) {
@@ -282,7 +283,7 @@ async function sendAlerts(alerts) {
       if (!w || Date.now() - T0 > CFG.maxRunMinutes * 60e3) { failures.push(f); continue; }
       try {
         const r = await runKeyword(w);
-        analyzed += r.count; newItems += r.newItems;
+        analyzed += r.count; newItems += r.newItems; okKeywords.add(w.keyword);
         if (r.empty) { empties.push(w.keyword); }
         for (const e of r.events) { const p = events.get(e.url); if (!p || gain(e) > gain(p)) events.set(e.url, Object.assign({ keyword: w.keyword }, e)); }
         log(`[${w.keyword}] recuperada na segunda chance`);
@@ -321,13 +322,25 @@ async function sendAlerts(alerts) {
   log(`Analisados ${analyzed} produtos em ${done - failures.length - empties.length} keywords${empties.length ? ` (${empties.length} sem resultados)` : ''}; ${events.size} mudaram; ${alerts.length} alertas a enviar${sel.queued ? `, ${sel.queued} na fila para a próxima execução` : ''}${sel.stale ? `, ${sel.stale} descartados da fila (preço já mudou/expirou)` : ''}.`);
   if (alerts.length) sent = await sendAlerts(alerts);
 
-  // Falhas: UMA mensagem só (não uma por keyword).
+  // Falhas. A Shopee derruba parte das chamadas ao acaso, então uma keyword falhando de vez em quando é NORMAL e não merece aviso.
+  // Avisa (UMA mensagem) só se: (a) muitas keywords falharam de uma vez / a API ficou instável / credencial, ou
+  // (b) a mesma keyword falhou em várias execuções seguidas (problema crônico).
+  const streak = db.radarPetFailStreak = db.radarPetFailStreak || {};
+  for (const k of okKeywords) delete streak[k];
+  for (const f of failures) streak[f.keyword] = (streak[f.keyword] || 0) + 1;
   if (failures.length) {
-    let diag = '';
-    const first = failures[0];
-    if (!FATAL.includes(first.code) && first.code !== 'NETWORK') { try { diag = await RadarAPI.diagnose(first.keyword); } catch (e) {} }
-    if (diag) console.error('--- DIAGNÓSTICO ---\n' + diag);
-    await sendText(`⚠️ Radar Shopee (nuvem): ${failures.length} de ${Math.max(done, failures.length)} keyword(s) com falha${stopReason === 'instavel' ? ' — INTERROMPIDO: a API está instável' : ''}.\nPrimeira: "${first.keyword}" — ${first.message.slice(0, 250)}${diag ? '\n\nDiagnóstico:\n' + diag : ''}`);
+    const chronic = failures.filter((f) => streak[f.keyword] >= CFG.failAlertAfterRuns);
+    const broad = aborted || massEmpty || stopReason === 'instavel' || failures.length > Math.max(5, done * 0.05);
+    const first = broad ? failures[0] : (chronic[0] || failures[0]);
+    if (broad || chronic.length) {
+      let diag = '';
+      if (broad && !FATAL.includes(first.code) && first.code !== 'NETWORK') { try { diag = await RadarAPI.diagnose(first.keyword); } catch (e) {} }
+      if (diag) console.error('--- DIAGNÓSTICO ---\n' + diag);
+      const lista = (broad ? failures : chronic).slice(0, 8).map((f) => `• ${f.keyword}${streak[f.keyword] > 1 ? ` (${streak[f.keyword]} execuções seguidas)` : ''}`).join('\n');
+      await notifyOnce(broad ? 'fail-broad' : 'fail-chronic', `⚠️ Radar Shopee (nuvem): ${broad ? `${failures.length} de ${Math.max(done, failures.length)} keyword(s) com falha${stopReason === 'instavel' ? ' — INTERROMPIDO: a API está instável' : ''}` : `keyword(s) falhando em ${CFG.failAlertAfterRuns}+ execuções seguidas`}.\n${lista}\nÚltimo erro: ${first.message.slice(0, 220)}${diag ? '\n\nDiagnóstico:\n' + diag : ''}`, broad ? 1 : 12);
+    } else {
+      log(`[falhas isoladas] ${failures.length} keyword(s) falharam (${failures.map((f) => f.keyword).join(', ')}): normal nesta API; sem aviso no Telegram. Aviso só após ${CFG.failAlertAfterRuns} execuções seguidas.`);
+    }
   }
   if (CFG.sendSummary && !failures.length) await sendText(`✅ Radar Shopee: ${analyzed} produtos em ${watch.length} keywords · ${sent} alerta(s) enviado(s).`);
 
