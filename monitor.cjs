@@ -18,6 +18,8 @@ const DEFAULTS = {
   cooldownHours: 168,             // não repete o mesmo produto por 7 dias...
   repeatMinDropPct: 3,            // ...a menos que ele fique pelo menos 3% mais barato que no último aviso (novo preço mínimo)
   concurrency: 3,                 // keywords consultadas ao mesmo tempo (a API demora ~segundos por chamada); cai para 1 se a Shopee limitar o ritmo
+  minDiscountPct: 30,             // SÓ envia produtos cujo desconto anunciado pela Shopee (a etiqueta "-30%") seja pelo menos este (0 = sem filtro)
+  deSource: 'anterior',           // texto "De:": 'anterior' = preço da coleta anterior; 'shopee' = preço original implícito no desconto da Shopee
   minRating: 4.0,                 // ignora produtos com nota menor (se a nota for conhecida)
   minSales: 10,                   // ignora produtos com menos vendas (se as vendas forem conhecidas)
   alertDelayMs: 3200,             // intervalo entre mensagens (o Telegram limita ~20/min em grupos)
@@ -134,7 +136,11 @@ const discUpOf = (e) => (e.disc !== null && e.prevDisc !== null ? e.disc - e.pre
 
 // "De" do texto: o preço anterior observado (queda) ou, se só o desconto subiu, o original que a própria Shopee exibe (preço ÷ (1 − desconto)).
 function alertKind(e) {
-  if (e.price < e.prevPrice - 0.005 && dropPctOf(e) >= CFG.minDropPct) return { kind: 'queda', from: e.prevPrice };   // só queda REAL de preço
+  if (e.price < e.prevPrice - 0.005 && dropPctOf(e) >= CFG.minDropPct) {   // só queda REAL de preço
+    let from = e.prevPrice;
+    if (CFG.deSource === 'shopee' && e.disc > 0) { const o = Math.round(e.price / (1 - e.disc / 100) * 100) / 100; if (o > e.price) from = o; }
+    return { kind: 'queda', from };
+  }
   if (CFG.alertOnDiscountIncrease && discUpOf(e) >= CFG.minDiscountIncreasePP && e.price <= e.prevPrice + 0.005 && e.disc > 0) {
     const from = Math.round(e.price / (1 - e.disc / 100) * 100) / 100;
     if (from > e.price) return { kind: 'desconto', from };
@@ -160,9 +166,11 @@ function selectAlerts(events) {
     add(Object.assign({}, q, { price: Number.isFinite(c.price) && c.price < q.price ? c.price : q.price }));
   }
 
-  const ok = [];
+  const ok = []; let lowDisc = 0;
   for (const a of pool.values()) {
     const c = cat[a.url] || {};
+    // Desconto anunciado mínimo (desconto desconhecido também fica de fora, pois não dá para garantir que é >= mínimo).
+    if (CFG.minDiscountPct > 0 && !(a.disc >= CFG.minDiscountPct)) { lowDisc++; continue; }
     if (Number.isFinite(c.rating) && c.rating < CFG.minRating) continue;
     if (Number.isFinite(c.sales) && c.sales < CFG.minSales) continue;
     const last = sent[a.url];
@@ -174,7 +182,7 @@ function selectAlerts(events) {
   ok.sort((x, y) => gain(y) - gain(x));
   const send = ok.slice(0, CFG.maxAlertsPerRun), rest = ok.slice(CFG.maxAlertsPerRun);
   db.radarPetQueue = rest.slice(0, 500);                             // o que não coube espera a próxima execução
-  return { send, queued: rest.length, stale };
+  return { send, queued: rest.length, stale, lowDisc };
 }
 
 // ---------- mensagem (formato do WhatsApp: *negrito* e ~riscado~) ----------
@@ -225,7 +233,7 @@ async function sendAlerts(alerts) {
   // Rodízio: se a execução anterior parou no meio (tempo/limite da API), esta recomeça de onde parou.
   const start = all.length ? (Number(db.radarPetCursor) || 0) % all.length : 0;
   const watch = all.slice(start).concat(all.slice(0, start));
-  log(`Radar: ${all.length} keywords${start ? ` (retomando da nº ${start + 1})` : ''} | alerta: queda ${CFG.minDropPct > 0 ? '≥ ' + CFG.minDropPct + '%' : 'de qualquer valor'}${CFG.alertOnDiscountIncrease ? ` ou desconto +${CFG.minDiscountIncreasePP} p.p.` : ''} | máx. ${CFG.maxAlertsPerRun}/execução | orçamento ${CFG.maxRunMinutes} min`);
+  log(`Radar: ${all.length} keywords${start ? ` (retomando da nº ${start + 1})` : ''} | alerta: desconto ≥ ${CFG.minDiscountPct}% e queda ${CFG.minDropPct > 0 ? '≥ ' + CFG.minDropPct + '%' : 'de qualquer valor'}${CFG.alertOnDiscountIncrease ? ` ou desconto +${CFG.minDiscountIncreasePP} p.p.` : ''} | máx. ${CFG.maxAlertsPerRun}/execução | orçamento ${CFG.maxRunMinutes} min`);
   const events = new Map(), failures = [], empties = [], okKeywords = new Set();
   let analyzed = 0, newItems = 0, aborted = false, done = 0, consecutive = 0, rateHits = 0, delay = CFG.keywordDelayMs, stopReason = '';
 
@@ -317,9 +325,9 @@ async function sendAlerts(alerts) {
 
   // Alertas: produto por produto.
   let sent = 0;
-  const sel = aborted ? { send: [], queued: 0, stale: 0 } : selectAlerts([...events.values()]);
+  const sel = aborted ? { send: [], queued: 0, stale: 0, lowDisc: 0 } : selectAlerts([...events.values()]);
   const alerts = sel.send;
-  log(`Analisados ${analyzed} produtos em ${done - failures.length - empties.length} keywords${empties.length ? ` (${empties.length} sem resultados)` : ''}; ${events.size} mudaram; ${alerts.length} alertas a enviar${sel.queued ? `, ${sel.queued} na fila para a próxima execução` : ''}${sel.stale ? `, ${sel.stale} descartados da fila (preço já mudou/expirou)` : ''}.`);
+  log(`Analisados ${analyzed} produtos em ${done - failures.length - empties.length} keywords${empties.length ? ` (${empties.length} sem resultados)` : ''}; ${events.size} mudaram; ${alerts.length} alertas a enviar${sel.queued ? `, ${sel.queued} na fila para a próxima execução` : ''}${sel.stale ? `, ${sel.stale} descartados da fila (preço já mudou/expirou)` : ''}${sel.lowDisc ? `, ${sel.lowDisc} ignorados por desconto anunciado abaixo de ${CFG.minDiscountPct}%` : ''}.`);
   if (alerts.length) sent = await sendAlerts(alerts);
 
   // Falhas. A Shopee derruba parte das chamadas ao acaso, então uma keyword falhando de vez em quando é NORMAL e não merece aviso.
